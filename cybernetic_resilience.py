@@ -35,12 +35,15 @@ class FaultTolerantHumanoidWrapper(gym.Wrapper):
         # 1.0 means healthy, 0.0 means locked/failed.
         self.health_vector = np.ones(self.action_dim, dtype=np.float32)
         
-        # Append the 17-dim Health Vector AND 17-dim Previous Action to the observation space
+        # Append the 17-dim Health Vector AND prev_action (17-dim) to the observation space
+        # Total: 376 (base) + 17 (health) + 17 (prev_action) = 410-dimensional observation
         obs_space = self.env.observation_space
-        act_low = self.env.action_space.low
-        act_high = self.env.action_space.high
-        low = np.concatenate([obs_space.low, np.zeros(self.action_dim, dtype=np.float32), act_low]).astype(np.float32)
-        high = np.concatenate([obs_space.high, np.ones(self.action_dim, dtype=np.float32), act_high]).astype(np.float32)
+        low = np.concatenate([obs_space.low,
+                               np.zeros(self.action_dim, dtype=np.float32),
+                               -np.ones(self.action_dim, dtype=np.float32)]).astype(np.float32)
+        high = np.concatenate([obs_space.high,
+                                np.ones(self.action_dim, dtype=np.float32),
+                                np.ones(self.action_dim, dtype=np.float32)]).astype(np.float32)
         self.observation_space = gym.spaces.Box(low=low, high=high, dtype=np.float32)
         
         # Joint indices 3 to 10 in Humanoid typically correspond to hips and knees.
@@ -56,10 +59,14 @@ class FaultTolerantHumanoidWrapper(gym.Wrapper):
         self.original_mass = self.env.unwrapped.model.body_mass.copy()
         self.original_friction = self.env.unwrapped.model.geom_friction.copy()
         
-        self.prev_action = np.zeros(self.action_dim, dtype=np.float32)
-        
         # Track global environment steps for annealing
         self.global_env_steps = 0
+        self.prev_action = np.zeros(self.action_dim, dtype=np.float32)
+
+    def set_global_steps(self, global_steps: int):
+        """ Dynamically sync the global training step count. """
+        self.global_env_steps = global_steps
+
     def set_curriculum_stage(self, stage: int):
         """ Dynamically set the curriculum stage. """
         self.stage = stage
@@ -83,8 +90,6 @@ class FaultTolerantHumanoidWrapper(gym.Wrapper):
         friction_factor = np.random.uniform(0.95, 1.05, size=self.original_friction.shape)
         self.env.unwrapped.model.geom_friction[:] = self.original_friction * friction_factor
         
-        self.prev_action = np.zeros(self.action_dim, dtype=np.float32)
-        
         # Apply logic based on the curriculum stage
         if self.stage == 1:
             # Stage 1: Normal Mastering - all healthy
@@ -102,11 +107,13 @@ class FaultTolerantHumanoidWrapper(gym.Wrapper):
             num_locked = np.random.choice([1, 2])
             self.locked_joints_this_episode = np.random.choice(self.leg_joint_indices, num_locked, replace=False)
             
+        # Reset prev_action at the start of each episode
+        self.prev_action = np.zeros(self.action_dim, dtype=np.float32)
+        
         return self._get_obs(obs), info
 
     def step(self, action):
         self.step_count += 1
-        self.global_env_steps += 1
         
         # Progressive Hardware Degradation Logic
         if self.stage in [2, 3]:
@@ -130,7 +137,6 @@ class FaultTolerantHumanoidWrapper(gym.Wrapper):
         obs, reward, terminated, truncated, info = self.env.step(masked_action)
         
         # Cap the maximum forward reward to prioritize stability over speed (cap at ~1.5 m/s)
-        # Humanoid-v4 usually provides 'reward_linvel' (or 'forward_reward' in some older versions)
         forward_reward = info.get('reward_linvel', info.get('forward_reward', 0.0))
         speed_cap_reward = 1.875 # 1.5 m/s * 1.25 reward scaling factor
         if forward_reward > speed_cap_reward:
@@ -138,45 +144,20 @@ class FaultTolerantHumanoidWrapper(gym.Wrapper):
             reward -= (forward_reward - speed_cap_reward)
         
         # 3. Reward Shaping: Compensation Survival Bonus
-        # If the agent is damaged (a joint is locked) and the episode hasn't terminated (the agent hasn't fallen),
-        # apply a +3.0 reward. This offsets the extreme control penalty (ctrl_cost) incurred by
-        # healthy limbs generating massive torque to overcompensate for the dead limb.
         if any(h < 1.0 for h in self.health_vector) and not terminated:
             reward += 3.0
             info["compensation_bonus"] = 3.0
         else:
             info["compensation_bonus"] = 0.0
             
-        # Penalty Annealing (Warm-up) Logic
-        # 0 to 10M: weight 0.0. 10M to 25M: linearly increase to 1.0. >25M: weight 1.0.
-        if self.global_env_steps < 10_000_000:
-            penalty_weight = 0.0
-        elif self.global_env_steps < 25_000_000:
-            penalty_weight = (self.global_env_steps - 10_000_000) / 15_000_000
-        else:
-            penalty_weight = 1.0
-        info["penalty_weight"] = penalty_weight
-        
-        # 4. Torso Stability Penalty (Force arm swinging)
-        # In Humanoid-v4, root angular velocities are at indices 25, 26, 27
-        torso_ang_vel = obs[25:28]
+        # Backward-compatible zero values for TensorBoard logging
+        info["penalty_weight"] = 0.0
+        info["torso_penalty"] = 0.0
+        info["smoothing_penalty"] = 0.0
             
-        # Tune down raw penalty scale (e.g. 0.05 instead of 0.1) and apply weight
-        raw_torso_penalty = 0.05 * np.linalg.norm(torso_ang_vel)
-        torso_penalty = raw_torso_penalty * penalty_weight
-        reward -= torso_penalty
-        info["torso_penalty"] = torso_penalty
-        
-        # 5. Action Smoothing / Wear Reduction
-        # Penalize rapid changes in action to prevent actuator wear
-        # Tune down raw penalty scale (e.g. 0.025 instead of 0.05) and apply weight
-        raw_smoothing_penalty = 0.025 * np.sum(np.square(action - self.prev_action))
-        smoothing_penalty = raw_smoothing_penalty * penalty_weight
-        reward -= smoothing_penalty
-        info["smoothing_penalty"] = smoothing_penalty
-        
+        # 6. Update prev_action AFTER using it for smoothing penalty (above)
         self.prev_action = action.copy()
-            
+        
         return self._get_obs(obs), reward, terminated, truncated, info
 class MetricsLoggerCallback(BaseCallback):
     """
@@ -186,6 +167,9 @@ class MetricsLoggerCallback(BaseCallback):
         super().__init__(verbose)
         
     def _on_step(self) -> bool:
+        # Broadcast the global training steps to all environments
+        self.training_env.env_method("set_global_steps", self.num_timesteps)
+        
         # Extract the list of info dictionaries from all active environments
         infos = self.locals.get("infos", [])
         
@@ -286,38 +270,50 @@ def create_vec_env(num_envs, load_path=None, training=True, z_range=(0.5, 2.0)):
 
 if __name__ == "__main__":
     import os
-    # Hyperparameters
-    TOTAL_TIMESTEPS_PHASE_1 = 50_000_000
-    TOTAL_TIMESTEPS_PHASE_2 = 25_000_000
-    NUM_ENVS = 4 # Change to 1 and use DummyVecEnv if encountering multiprocessing issues
+    # Hyperparameters — SB3 locomotion best-practice config (n_steps=512, target_kl=0.05)
+    # Phase 1 = 35M: Run15 converged at 28M (ep_len=976), +7M buffer ensures solid baseline
+    # Phase 2 = 65M: Core of the project — maximize resilience/compensation training budget
+    # Total = 100M steps
+    TOTAL_TIMESTEPS_PHASE_1 = 35_000_000
+    TOTAL_TIMESTEPS_PHASE_2 = 65_000_000
+    NUM_ENVS = 4
     
     print("Initializing Environments...")
-    # 1. Initialize custom environment wrapped in SubprocVecEnv and VecNormalize for Distributed PPO
-    # Phase 1: STRICT upright walking. Any crawling/knee-walking causes immediate termination.
     vec_env = create_vec_env(NUM_ENVS, z_range=(1.0, 2.0))
     
     print("=== PHASE 1: Foundation Training (Healthy State Only) ===")
-    # Force all envs into Stage 1 permanently for this phase
     vec_env.env_method("set_curriculum_stage", 1)
     
-    # 2. Initialize the PPO model with optimized hyperparameters
+    # 2. PPO with SB3 rl-baselines3-zoo proven locomotion hyperparameters
+    # Key changes vs failed runs:
+    #  - n_steps=512 (smaller rollouts → more frequent policy updates)
+    #  - batch_size=64 (standard; fewer but more diverse minibatches)
+    #  - LR=2.5e-4→2.5e-5 (standard range; not too small to cause stagnation)
+    #  - use_sde=False (eliminates unbounded std explosion)
+    #  - target_kl=0.05 (early-stops epoch updates when KL is too large)
+    #  - net_arch=[256,256] (stable capacity; [512,512] requires very small LR)
     model = PPO(
         policy="MlpPolicy",
         env=vec_env,
-        n_steps=2048,
-        batch_size=512, # Increased batch size for more stable gradient estimates
-        learning_rate=linear_schedule(5e-5, 1e-6), # Linear decay schedule
-        ent_coef=0.01,
-        use_sde=True,          # Enable gSDE for smooth mechanical exploration
-        sde_sample_freq=4,     # Sample gSDE noise every 4 steps
+        n_steps=512,
+        batch_size=64,
+        n_epochs=10,
+        gae_lambda=0.95,
+        gamma=0.99,
+        learning_rate=linear_schedule(2.5e-4, 2.5e-5),
+        ent_coef=0.0,
+        clip_range=0.2,
+        target_kl=0.05,                            # KEY: stops epoch early if KL > 0.05
+        use_sde=False,                             # No gSDE — avoids unbounded std growth
         verbose=1,
         tensorboard_log=os.path.expanduser("~/tensorboard_logs/cybernetic_resilience/"),
-        policy_kwargs=dict(net_arch=[512, 512]) # Expanded Network Capacity
+        policy_kwargs=dict(net_arch=[256, 256]),   # Stable capacity
+        device="cuda"
     )
     
     # Initialize the CheckpointCallback
     checkpoint_callback = CheckpointCallback(
-        save_freq=125000, # 500,000 / 4 (NUM_ENVS)
+        save_freq=125000, # Save checkpoint every 500,000 global steps (500k / 4 envs)
         save_path="./models/checkpoints/",
         name_prefix="ppo_humanoid"
     )
@@ -352,11 +348,12 @@ if __name__ == "__main__":
     
     # 3. Load the saved model, attaching the current vec_env
     # We pass the learning_rate schedule via custom_objects so it correctly decays again in Phase 2
-    # Use a lower starting LR (1e-5) to preserve Phase 1 weights while adapting to joint failures
+    # Use a moderate starting LR (5e-5) to adapt to joint failures while keeping VecNormalize matching
     custom_objects = {
-        "learning_rate": linear_schedule(1e-5, 1e-6),
-        "use_sde": True,
-        "sde_sample_freq": 4
+        "learning_rate": linear_schedule(2.5e-5, 2.5e-6), # Conservative fine-tuning
+        "use_sde": False,
+        "target_kl": 0.05,
+        "device": "cuda"
     }
     model = PPO.load("ppo_humanoid_healthy_baseline", env=vec_env, custom_objects=custom_objects)
     
